@@ -2,10 +2,12 @@
 
 Small Python observability toolkit for Codex native OpenTelemetry logs.
 
-It does two things:
+It does four things:
 
 - `codex-logger-otel`: receives Codex OTLP/HTTP JSON logs and writes normalized JSONL.
 - `codex-logger-report`: summarizes token and tool usage by project and conversation id.
+- `codex-logger-dashboard`: generates a local HTML dashboard with filters and charts.
+- `codex-logger-cleanup`: previews or deletes telemetry records for one project.
 
 Codex already exposes prompts, token counts, and tool/runtime events through native OpenTelemetry. This project keeps only the local receiver and reporting layer around that source of truth.
 
@@ -81,9 +83,66 @@ codex-logger-report --sessions-dir "$HOME/.codex/sessions"
 codex-logger-report --json
 ```
 
+## Dashboard
+
+Generate and open a static dashboard:
+
+```bash
+codex-logger-dashboard --open
+```
+
+Default output:
+
+```text
+~/.codex/codex-logger/dashboard.html
+```
+
+The dashboard uses `~/.codex/session_index.jsonl` and `~/.codex/sessions` to label each conversation as `folder · thread title`. It embeds the current usage snapshot into the HTML file and loads Chart.js from the CDN for graphs.
+
+Useful options:
+
+```bash
+codex-logger-dashboard --project codex-logger
+codex-logger-dashboard --output ./dashboard.html
+codex-logger-dashboard --otel-log /Shared/codex-logger/codex-otel.jsonl
+codex-logger-dashboard --sessions-dir "$HOME/.codex/sessions"
+codex-logger-dashboard --session-index "$HOME/.codex/session_index.jsonl"
+```
+
+## Cleanup Project Telemetry
+
+Preview telemetry records that would be removed for a project:
+
+```bash
+codex-logger-cleanup --project codex-logger
+```
+
+Apply the cleanup after checking the matched project list:
+
+```bash
+codex-logger-cleanup --project codex-logger --apply
+```
+
+The cleanup command matches either the full project path or the folder basename used by the dashboard. It rewrites only the OTEL JSONL file and preserves unrelated projects, invalid JSONL lines, and session metadata. Every applied cleanup writes a timestamped backup next to the log before changing it.
+
+Useful options:
+
+```bash
+codex-logger-cleanup --project /Users/me/Projects/codex-logger --apply
+codex-logger-cleanup --project codex-logger --otel-log /Shared/codex-logger/codex-otel.jsonl
+codex-logger-cleanup --project codex-logger --sessions-dir "$HOME/.codex/sessions"
+codex-logger-cleanup --project codex-logger --session-index "$HOME/.codex/session_index.jsonl"
+codex-logger-cleanup --project codex-logger --backup-dir "$HOME/.codex/codex-logger/backups" --apply
+```
+
 ## Verify
 
 ```bash
 python -m pytest
 python -m ruff check .
 ```
+
+## TODO 
+1. Add support for Claude Code
+2. Add support for Opencode
+3. Harness project with Openspec

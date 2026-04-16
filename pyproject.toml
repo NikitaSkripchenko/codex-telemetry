@@ -21,6 +21,8 @@ dev = [
 ]
 
 [project.scripts]
+codex-logger-cleanup = "codex_logger.cleanup:main"
+codex-logger-dashboard = "codex_logger.dashboard:main"
 codex-logger-otel = "codex_logger.otel_receiver:main"
 codex-logger-report = "codex_logger.report:main"
 

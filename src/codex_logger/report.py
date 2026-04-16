@@ -5,13 +5,14 @@ import json
 import os
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from .otel_receiver import DEFAULT_LOG_DIR, DEFAULT_OUTPUT_NAME
 
 DEFAULT_SESSIONS_DIR = "~/.codex/sessions"
+DEFAULT_SESSION_INDEX = "~/.codex/session_index.jsonl"
 UNKNOWN_CONVERSATION = "(unknown conversation)"
 UNKNOWN_PROJECT = "(unknown project)"
 
@@ -29,12 +30,23 @@ class SessionMetadata:
     created_at: str | None = None
     model: str | None = None
     provider: str | None = None
+    thread_name: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class SessionIndexEntry:
+    conversation_id: str
+    thread_name: str | None = None
+    updated_at: str | None = None
 
 
 @dataclass
 class ConversationUsage:
     conversation_id: str
     project: str
+    project_folder: str | None = None
+    thread_name: str | None = None
     events: int = 0
     tool_calls: int = 0
     tokens: Counter[str] = field(default_factory=Counter)
@@ -46,6 +58,22 @@ class ConversationUsage:
     @property
     def total_tokens(self) -> int:
         return int(self.tokens.get("total", 0))
+
+    @property
+    def short_id(self) -> str:
+        if self.conversation_id == UNKNOWN_CONVERSATION:
+            return UNKNOWN_CONVERSATION
+        return self.conversation_id[:8]
+
+    @property
+    def label(self) -> str:
+        if self.project_folder and self.thread_name:
+            return f"{self.project_folder} · {self.thread_name}"
+        if self.project_folder:
+            return self.project_folder
+        if self.thread_name:
+            return self.thread_name
+        return self.short_id
 
 
 @dataclass
@@ -80,6 +108,7 @@ class ProjectUsage:
 class UsageReport:
     otel_log: str
     sessions_dir: str
+    session_index: str | None
     projects: dict[str, ProjectUsage]
     unmapped_conversations: set[str] = field(default_factory=set)
     invalid_lines: int = 0
@@ -89,11 +118,14 @@ def build_usage_report(
     *,
     otel_log: Path,
     sessions_dir: Path,
+    session_index: Path | None = None,
     project_filter: str | None = None,
 ) -> UsageReport:
     otel_log = otel_log.expanduser()
     sessions_dir = sessions_dir.expanduser()
-    session_map = load_session_metadata(sessions_dir)
+    if session_index is not None:
+        session_index = session_index.expanduser()
+    session_map = load_session_metadata(sessions_dir, session_index=session_index)
     projects: dict[str, ProjectUsage] = {}
     unmapped_conversations: set[str] = set()
     invalid_lines = 0
@@ -103,9 +135,9 @@ def build_usage_report(
             invalid_lines += 1
             continue
 
-        conversation_id = _conversation_id(record) or UNKNOWN_CONVERSATION
+        conversation_id = conversation_id_for_record(record)
         metadata = session_map.get(conversation_id)
-        project = _project_path(record) or (metadata.cwd if metadata else None) or UNKNOWN_PROJECT
+        project = project_for_record(record, session_map)
         if metadata is None and conversation_id != UNKNOWN_CONVERSATION:
             unmapped_conversations.add(conversation_id)
         if project_filter and project_filter.lower() not in project.lower():
@@ -114,30 +146,97 @@ def build_usage_report(
         project_usage = projects.setdefault(project, ProjectUsage(project=project))
         conversation = project_usage.conversations.setdefault(
             conversation_id,
-            ConversationUsage(conversation_id=conversation_id, project=project),
+            ConversationUsage(
+                conversation_id=conversation_id,
+                project=project,
+                project_folder=_project_folder(project),
+                thread_name=metadata.thread_name if metadata else None,
+            ),
         )
         _add_record(conversation, record)
 
     return UsageReport(
         otel_log=str(otel_log),
         sessions_dir=str(sessions_dir),
+        session_index=str(session_index) if session_index is not None else None,
         projects=dict(sorted(projects.items())),
         unmapped_conversations=unmapped_conversations,
         invalid_lines=invalid_lines,
     )
 
 
-def load_session_metadata(sessions_dir: Path) -> dict[str, SessionMetadata]:
+def conversation_id_for_record(record: dict[str, Any]) -> str:
+    return _conversation_id(record) or UNKNOWN_CONVERSATION
+
+
+def project_for_record(
+    record: dict[str, Any],
+    session_map: dict[str, SessionMetadata],
+) -> str:
+    conversation_id = conversation_id_for_record(record)
+    metadata = session_map.get(conversation_id)
+    return _project_path(record) or (metadata.cwd if metadata else None) or UNKNOWN_PROJECT
+
+
+def load_session_metadata(
+    sessions_dir: Path,
+    *,
+    session_index: Path | None = None,
+) -> dict[str, SessionMetadata]:
     sessions_dir = sessions_dir.expanduser()
-    if not sessions_dir.exists():
-        return {}
+    index_entries = load_session_index(session_index) if session_index is not None else {}
 
     metadata_by_id: dict[str, SessionMetadata] = {}
-    for path in sorted(sessions_dir.rglob("*.jsonl")):
-        metadata = _read_session_metadata(path)
-        if metadata is not None:
-            metadata_by_id[metadata.conversation_id] = metadata
+    if sessions_dir.exists():
+        for path in sorted(sessions_dir.rglob("*.jsonl")):
+            metadata = _read_session_metadata(path)
+            if metadata is not None:
+                metadata_by_id[metadata.conversation_id] = metadata
+
+    for conversation_id, index_entry in index_entries.items():
+        metadata = metadata_by_id.get(conversation_id)
+        if metadata is None:
+            metadata_by_id[conversation_id] = SessionMetadata(
+                conversation_id=conversation_id,
+                cwd=None,
+                path="",
+                thread_name=index_entry.thread_name,
+                updated_at=index_entry.updated_at,
+            )
+            continue
+        metadata_by_id[conversation_id] = replace(
+            metadata,
+            thread_name=index_entry.thread_name or metadata.thread_name,
+            updated_at=index_entry.updated_at or metadata.updated_at,
+        )
     return metadata_by_id
+
+
+def load_session_index(session_index: Path | None) -> dict[str, SessionIndexEntry]:
+    if session_index is None:
+        return {}
+    session_index = session_index.expanduser()
+    if not session_index.exists():
+        return {}
+
+    entries: dict[str, SessionIndexEntry] = {}
+    with session_index.open(encoding="utf-8") as file:
+        for line in file:
+            value = _parse_json_line(line)
+            if not isinstance(value, dict):
+                continue
+            conversation_id = _text(value.get("id"))
+            if conversation_id is None:
+                continue
+            candidate = SessionIndexEntry(
+                conversation_id=conversation_id,
+                thread_name=_text(value.get("thread_name")),
+                updated_at=_text(value.get("updated_at")),
+            )
+            current = entries.get(conversation_id)
+            if current is None or _is_newer(candidate.updated_at, current.updated_at):
+                entries[conversation_id] = candidate
+    return entries
 
 
 def format_text_report(report: UsageReport, *, limit: int = 50) -> str:
@@ -254,11 +353,13 @@ def report_to_dict(report: UsageReport) -> dict[str, Any]:
     return {
         "otel_log": report.otel_log,
         "sessions_dir": report.sessions_dir,
+        "session_index": report.session_index,
         "invalid_lines": report.invalid_lines,
         "unmapped_conversations": sorted(report.unmapped_conversations),
         "projects": [
             {
                 "project": project.project,
+                "project_folder": _project_folder(project.project),
                 "events": project.events,
                 "tool_calls": project.tool_calls,
                 "tokens": dict(project.tokens),
@@ -266,6 +367,10 @@ def report_to_dict(report: UsageReport) -> dict[str, Any]:
                 "conversations": [
                     {
                         "conversation_id": conversation.conversation_id,
+                        "short_conversation_id": conversation.short_id,
+                        "label": conversation.label,
+                        "project_folder": conversation.project_folder,
+                        "thread_name": conversation.thread_name,
                         "events": conversation.events,
                         "tool_calls": conversation.tool_calls,
                         "tokens": dict(conversation.tokens),
@@ -290,6 +395,7 @@ def main(argv: list[str] | None = None) -> None:
     report = build_usage_report(
         otel_log=_resolve_otel_log(args),
         sessions_dir=args.sessions_dir,
+        session_index=args.session_index,
         project_filter=args.project,
     )
     if args.json:
@@ -319,6 +425,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=Path,
         default=Path(DEFAULT_SESSIONS_DIR),
         help="Codex sessions directory used to map conversation ids to project cwd.",
+    )
+    parser.add_argument(
+        "--session-index",
+        type=Path,
+        default=Path(DEFAULT_SESSION_INDEX),
+        help="Codex session index JSONL used to map conversation ids to thread names.",
     )
     parser.add_argument(
         "--project",
@@ -394,6 +506,14 @@ def _parse_json_line(line: str) -> Any:
         return json.loads(line)
     except json.JSONDecodeError:
         return None
+
+
+def _is_newer(candidate: str | None, current: str | None) -> bool:
+    if candidate is None:
+        return False
+    if current is None:
+        return True
+    return candidate > current
 
 
 def _add_record(conversation: ConversationUsage, record: dict[str, Any]) -> None:
@@ -615,6 +735,13 @@ def _top_label(counter: Counter[str]) -> str:
     if not counter:
         return "-"
     return counter.most_common(1)[0][0]
+
+
+def _project_folder(project: str) -> str | None:
+    if not project or project == UNKNOWN_PROJECT:
+        return None
+    name = Path(project).name
+    return name or project
 
 
 def _text(value: Any) -> str | None:
